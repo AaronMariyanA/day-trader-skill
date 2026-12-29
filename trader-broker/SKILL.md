@@ -23,7 +23,7 @@ The Order Executor is the only skill in this pack that can lead to a real
 order, so it is the strictest. An order reaches the market only after three
 separate gates, every time, for every order:
 
-1. **trader-risk passed this exact order today** (matched by fingerprint).
+1. **trader-risk passed this exact order in the last 15 minutes** (matched by fingerprint).
 2. **The user typed an explicit yes for this one order** in the chat.
 3. **The user clicked Allow once** on Claude's own permission card, which
    appears because the order tool is set to "Needs approval".
@@ -33,6 +33,7 @@ Two yeses from the user, one PASS from the rules. No yes, no order.
 `${CLAUDE_SKILL_DIR}` below is this skill's folder (where this SKILL.md lives).
 
 ```bash
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" account --number PA1234567890   # once a day: is this the right account?
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" show                     # every ticket, READY or not
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes"
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" result --index 1 --status placed --broker-id ID --filled-qty 8 --filled-price 364.20
@@ -43,14 +44,15 @@ python3 "${CLAUDE_SKILL_DIR}/ticket.py" log
 
 `ticket.py` never talks to a broker. It renders tickets, checks that a reply
 is a real yes for that order, builds the flatten ticket, and keeps the log in
-`trader/state/broker.json`. `--now "2026-10-19 10:15"` pins the clock (New York time).
+`trader/state/broker.json`. `--now "2026-10-19 10:15"` pins the clock (New York time)
+for practice and tests. Never use it for an order that may really be placed.
 
 ## What it reads and writes
 
 | file | what |
 | --- | --- |
 | `trader/orders.json` | the proposed orders (trader-budget writes it; `flatten` replaces it) |
-| `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
+| `trader/state/risk.json` | trader-risk's verdicts; only a PASS that has not run out is READY |
 | `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
 | `trader/portfolio.json` | cash and shares, updated by `fill` and by `result --filled-qty` |
 | `trader/plan.json` | the flat-by time for `flatten` |
@@ -60,7 +62,8 @@ is a real yes for that order, builds the flatten ticket, and keeps the log in
 Alpaca's own server is github.com/alpacahq/alpaca-mcp-server (MIT). It runs on
 the user's computer inside Claude Desktop. It is not in Claude's connector
 directory. It trades on a **paper** account unless told otherwise. Checked
-against its source on 2026-10-20 (version 2.4.0).
+against its source on 2026-12-29 (version 2.4.1, the version named below, so a
+new release is not picked up until someone has looked at it).
 
 1. The user makes an Alpaca account and creates **paper trading** API keys in
    the Alpaca dashboard. Paper keys are separate from live keys.
@@ -75,7 +78,7 @@ against its source on 2026-10-20 (version 2.4.0).
   "mcpServers": {
     "alpaca": {
       "command": "uvx",
-      "args": ["alpaca-mcp-server"],
+      "args": ["alpaca-mcp-server@2.4.1"],
       "env": {
         "ALPACA_API_KEY": "paste your paper key here, in this file only",
         "ALPACA_SECRET_KEY": "paste your paper secret here, in this file only",
@@ -108,8 +111,11 @@ against its source on 2026-10-20 (version 2.4.0).
    - read-only tools (`get_account_info`, `get_all_positions`, `get_open_position`,
      `get_orders`, `get_clock`, `get_stock_snapshot`, `get_stock_latest_quote`):
      Always allow is fine.
-6. Check it: ask Claude for the Alpaca account info (read only) and confirm
-   in the Alpaca dashboard that it is the paper account.
+6. **Name the account.** The user copies their paper account number from the
+   Alpaca dashboard into `"alpaca_account"` in `trader/config.json` themselves.
+   Never fill it in from `get_account_info`: then it would only agree with
+   itself. `"paper": true` is what the user meant to use; the account number
+   shows which account is really connected.
 
 In Claude Code instead of Claude Desktop, keep the order tool on ask in
 `.claude/settings.json`: `"permissions": {"ask": ["mcp__alpaca__place_stock_order"]}`,
@@ -137,20 +143,27 @@ that draft orders to Needs approval too.
 
 ## Steps: the entry
 
+0. Once a day: read `account_number` with `get_account_info` (read only), then
+   `ticket.py account --number <it>`. WRONG ACCOUNT means stop and tell the
+   user. Without this check no order can be approved. With IBKR, skip it: the
+   user sees the account when they approve in IBKR.
 1. `ticket.py show`. Only READY tickets go to the user. A ticket that is NOT
    READY or BLOCKED goes back to `/trader-risk`.
 2. Show ONE ticket and ask: "Place this order? Reply yes or no." One order
    per question. Never offer "yes to all".
 3. Run `ticket.py approve --index N --reply "<the user's reply, word for word>"`.
    If it prints "Not recorded", the reply was not an explicit yes for this
-   order (for example "sure", "yes to all", or a yes that names a different
-   stock or amount). Ask again. Never turn a reply into a yes yourself.
-4. Only after "Recorded your yes", call `place_stock_order` with exactly the
-   JSON the ticket printed. Claude's card appears: Allow once or Deny.
+   order (for example "sure", "yes to all", "yes never mind", or a yes that
+   names a different stock, side or amount). Any word it does not know means
+   ask again. Never turn a reply into a yes yourself.
+4. Only after "Recorded your yes", and before the time it prints, call
+   `place_stock_order` with exactly the JSON the ticket printed. Past that
+   time, record it as failed, check again and ask again. Claude's card appears: Allow once or Deny.
 5. Record what happened: `ticket.py result --index N --status placed
    --broker-id <id> --filled-qty Q --filled-price P` (the fill from the
    response or `get_open_position`), or `--status denied`, or `--status failed`
-   with `--note`. A failed order is not retried without a new check and a new yes.
+   with `--note`. If the broker later cancels it unfilled, `--status canceled`.
+   Until a result is recorded the order counts as placed. A failed order is not retried without a new check and a new yes.
    The log keeps the entry's max loss for trader-risk's daily limit.
 
 ## Steps: while it is open, and out by the close
@@ -174,7 +187,7 @@ that draft orders to Needs approval too.
 ## Example: the reel
 
 ```
-ORDER 1 of 1, PAPER account, Alpaca
+ORDER 1 of 1, PAPER account ending 7890 (checked today), Alpaca
   BUY 8 TSLA, market, good for today
   stop-loss 358.32
   take-profit 370.04

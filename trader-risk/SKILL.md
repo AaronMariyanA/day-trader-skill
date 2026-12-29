@@ -32,8 +32,11 @@ keep each loss and each day's losses small. They do not make a trade win.
 python3 "${CLAUDE_SKILL_DIR}/check.py"                           # trader/ files; writes trader/state/risk.json
 python3 "${CLAUDE_SKILL_DIR}/check.py" --json
 python3 "${CLAUDE_SKILL_DIR}/check.py" --no-write                # look without recording
-python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock (New York time)
+python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # practice and tests only: pins the clock (New York time)
 ```
+
+Never use `--now` or `--today` when checking an order that may really be placed: they override the clock the
+15-minute limit and the entry window depend on.
 
 ## What it reads and writes
 
@@ -50,8 +53,8 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock
 
 An **entry** opens or adds to a position: a buy, or a sell that would go
 short. An **exit** only reduces what you already hold. Getting out must
-always be possible, so an exit is checked for format, asset and short sales
-only. Every other rule (day limits, entry window, loss, reward:risk, blocked
+always be possible, so an exit is checked for format, asset, short sales and
+selling the same shares twice only. Every other rule (day limits, entry window, loss, reward:risk, blocked
 list, size, duplicates) turns into a warning for an exit, never a BLOCK.
 
 ## The checks
@@ -68,7 +71,8 @@ batch that is fine order by order but breaks a limit together is caught.
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
 | position | (entries) the stock would be over `max_position_pct` of the account |
 | cash | (entries) the buy would leave less than the cash buffer, or need margin |
-| stop | (entries) no stop while `require_stop` is true (a bracket `stop_loss_stop_price`, or the order's plan stop); a stop on the wrong side of the entry |
+| stop | (entries) no stop at the broker while `require_stop` is true (a bracket `stop_loss_stop_price`; a stop written only in the plan closes nothing); a stop on the wrong side of the entry |
+| price | (entries) the only price for the stock is over 15 minutes old: refresh it first |
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
 | reward:risk | (entries) (target minus entry) / (entry minus stop) under `min_reward_risk` |
 | daily loss | (entries) the max losses at the stops of today's entries, plus this one, over `max_daily_loss_usd` |
@@ -77,14 +81,24 @@ batch that is fine order by order but breaks a limit together is caught.
 | pdt | (entries, only with `pdt_guard` true) 3 day trades already in the last 5 business days |
 | duplicate | (entries) the same symbol and side twice in one batch, or already placed today |
 | daily limit | (entries) `max_orders_per_day` orders already placed today |
+| sold twice | (exits) shares that already have a sell placed today, until its fill or its cancel is recorded |
 
 How the numbers work:
 
 - **The entry it measures from**: the limit price for a limit order. For a
   market order, the HIGHER of the plan's entry and a fresh price from
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot
-  understate the risk at 10:55 after the price ran up. An older price is not
-  used, and it says so.
+  understate the risk at 10:55 after the price ran up. When the only price is
+  older than that, an entry is blocked until you refresh it. With no price at
+  all it measures from the plan's entry and says so.
+- **Rules are read strictly.** `"$50"`, `null`, `0` for a limit or `"true"` in
+  quotes stops the check with an error: nothing passes. A limit is switched
+  off only by writing `"off"`, and every check then prints LIMIT OFF.
+- **A PASS runs out** after 15 minutes, or sooner when its price turns 15
+  minutes old or the entry window ends (`valid_until`). It also stops counting
+  when the rules or the order's plan change.
+- **A yes counts as placed** until its result is recorded, because the order
+  may already be at the broker.
 - **Daily loss** counts the full max loss of every entry placed today, win or
   lose, as trader-broker logged it. Three full-size trades use up a $150 day.
 - **The window** is New York time, worked out in the tool (daylight saving
@@ -99,8 +113,8 @@ How the numbers work:
   `pdt_guard` on if yours does.
 
 Warnings do not block, but say them to the user: a LIVE account, a number
-sent as a number instead of a string, a stop that lives only in the plan and
-not at the broker, a price too old to use, an early close today.
+sent as a number instead of a string, a limit that is switched off, a yes
+with no recorded result, holdings valued at an old price, an early close today.
 
 ## Steps
 
@@ -115,7 +129,7 @@ not at the broker, a price too old to use, an early close today.
    limit yourself.
 4. If the order changes in any way, run the check again. trader-broker matches
    each order to its verdict by fingerprint, so an edited order is not ready
-   until it passes again, and a verdict from yesterday does not count today.
+   until it passes again. A verdict lasts 15 minutes at most.
 
 ## Example: the reel
 

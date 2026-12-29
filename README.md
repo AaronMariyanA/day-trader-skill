@@ -112,7 +112,7 @@ An example, the trade in the reel: Tesla, Monday October 19 2026, real data.
    take-profit 370.04.
 7. **`/trader-risk`** checks it against your limits: the max loss, the daily
    loss limit, trades per day, reward to risk, the entry window, position
-   size and cash. PASS or BLOCK, with the reason.
+   size and cash. PASS or BLOCK, with the reason. A PASS lasts 15 minutes.
 8. **`/trader-broker`** shows you the ticket in plain words. You type yes for
    that exact order. Claude calls your brokerage connector (Alpaca's MCP
    server, paper account by default), and Claude's own "Allow once / Deny"
@@ -168,11 +168,15 @@ selling or leverage unless you turn them on.
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
-variables, never in the chat.
+variables, never in the chat. Copy your paper account number from the Alpaca
+dashboard into `"alpaca_account"` in `trader/config.json`: no order can be
+approved until the connected account matches it.
 
 **The Time Machine is a simulation, not a prediction.** It is built from the
 stock's own last 60 days of 5-minute bars. The future can do things those 60
-days never did: an earnings report, a halt, a headline. Treat its odds as a
+days never did: an earnings report, a halt, a headline. It leaves out trading
+costs and assumes the stop and target fill at their exact price, so real
+results would be worse. Treat its odds as a
 reality check, never as a promise.
 
 **A stop is a plan, not a guarantee.** In a fast market or across a gap, a

@@ -15,6 +15,7 @@
   "flat_by": "15:55",
   "fractional": false,
   "broker": "alpaca",
+  "alpaca_account": "",
   "paper": true,
   "blocked": [],
   "allow_options": false,

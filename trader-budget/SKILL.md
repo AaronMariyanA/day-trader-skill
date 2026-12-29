@@ -62,6 +62,11 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
 - **blocked**: tickers they never want to trade.
 - Keep **paper** true until they have watched it work on a paper account.
+- **alpaca_account**: the account number, which the user copies from the Alpaca dashboard. trader-broker
+  approves nothing until the connected account matches it. Never fill it in from `get_account_info`.
+
+Write numbers plainly: `50`, not `"$50"`. A rule that cannot be read stops the tools with an error, and `0`
+or `null` does not switch a limit off. Only the word `"off"` does, and only when the user asks for it.
 
 ## Step 2: size the trade
 
