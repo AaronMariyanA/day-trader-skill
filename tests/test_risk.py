@@ -22,7 +22,7 @@ QUOTE_TIME = datetime.datetime(2026, 10, 19, 14, 52, 13)   # Yahoo's TSLA quote 
 # v1's rules with every day-trade check switched off: the long-term checks still hold
 V1 = {"budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000, "min_order_usd": 5,
       "max_orders_per_day": 10, "require_stop": False, "no_entries_before": None, "no_entries_after": None,
-      "max_trades_per_day": 0, "max_daily_loss_usd": 0, "max_loss_per_trade_usd": 0, "min_reward_risk": 0}
+      "max_trades_per_day": "off", "max_daily_loss_usd": "off", "max_loss_per_trade_usd": "off", "min_reward_risk": 0}
 
 
 def at(text):
@@ -151,11 +151,12 @@ class DayTradeChecks(unittest.TestCase):
         self.assertEqual(verdicts(res), ["PASS"])
         self.assertIn("no stop", warnings(res))
 
-    def test_a_plan_stop_counts_but_warns(self):
+    def test_a_plan_stop_is_not_enough_unless_you_allow_it(self):
         o = tsla()
         for k in ("order_class", "take_profit_limit_price", "stop_loss_stop_price"):
             o.pop(k)
-        res = self.one(o)
+        self.assertIn("stop: the stop 358.32 is only in the plan", reasons(self.one(o)))
+        res = self.one(o, require_stop=False)
         self.assertEqual(verdicts(res), ["PASS"])
         self.assertIn("in the plan only", warnings(res))
         self.assertEqual(res["results"][0]["max_loss"], 46.88)
@@ -457,7 +458,7 @@ class V1Checks(unittest.TestCase):
 
     def test_live_account_warns(self):
         res = check.check([buy("KO", 100)], v1(paper=False), today=V1_TODAY)
-        self.assertIn("LIVE", res["warnings"][0])
+        self.assertIn("LIVE", " ".join(res["warnings"]))
 
 
 class Cli(unittest.TestCase):

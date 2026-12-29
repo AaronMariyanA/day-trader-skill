@@ -27,6 +27,8 @@ What blocks an order (every order):
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
   short         selling more than you hold, unless "allow_short": true
+  sold twice    selling shares that already have a sell placed today, until
+                its fill or its cancel is recorded
 
 What blocks an entry (on top):
 
@@ -36,9 +38,11 @@ What blocks an entry (on top):
   cash          the buy would dip into your cash buffer, or need margin
   duplicate     the same symbol and side twice in this batch, or already
                 placed today (trader/state/broker.json)
+  price         the only price for the stock is over 15 minutes old
   daily limit   max_orders_per_day orders placed today
-  stop          no stop while "require_stop": true (a bracket stop_loss_stop_price
-                or the order's plan stop); a stop on the wrong side of the entry
+  stop          no stop at the broker while "require_stop": true (a bracket
+                stop_loss_stop_price; a stop that is only in the plan closes
+                nothing); a stop on the wrong side of the entry
   loss          qty x (entry - stop) over max_loss_per_trade_usd. The entry is
                 the limit price for a limit order, else the HIGHER of the plan's
                 entry and a fresh price (under 15 minutes old), so a stale plan
@@ -53,6 +57,14 @@ What blocks an entry (on top):
                 3 hours earlier too)
   pdt           only with "pdt_guard": true: 3 day trades already in the last
                 5 business days (a 4th would trip the old pattern-day-trader rule)
+
+Orders you said yes to count as placed until their result is recorded.
+
+Rules that cannot be read ("$50", null, "true" in quotes, 0 for a limit) stop
+the check with an error. To switch a limit off on purpose, set it to "off".
+
+A PASS runs out after 15 minutes, or sooner when the price it used turns 15
+minutes old or the entry window ends ("valid_until", New York time).
 
 Exit code 0 when every order passes, 1 when any order is blocked.
 The verdicts go to trader/state/risk.json with a fingerprint of each order,
@@ -126,6 +138,67 @@ EARLY = datetime.time(13, 0)
 
 class RiskError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- the rules
+
+# Every rule is read by the same strict reader (same code in trader-budget/size.py). A limit that
+# cannot be read stops the run: it never switches itself off.
+CAPS = ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_order_usd", "max_trades_per_day",
+        "max_orders_per_day")                       # above 0, or "off" to switch it off on purpose
+FLOORS = ("min_order_usd", "min_reward_risk", "cash_buffer_pct")                              # 0 or more
+SWITCHES = ("require_stop", "paper", "allow_options", "allow_margin", "allow_short", "pdt_guard")
+
+
+def _plain_number(v):
+    """50, 50.0 or "50" -> the number; anything else ("$50", true, null, "nan") -> None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    if isinstance(v, str):
+        if not re.match(r"^\s*\d+(\.\d+)?\s*$", v):
+            return None
+        v = float(v)
+    return v if v == v and abs(v) != float("inf") else None
+
+
+def clean_rules(c):
+    """(rules, problems, switched off). The rules with every number read; a cap set to "off" becomes None."""
+    c, bad, off = dict(c), [], []
+    for k in CAPS:
+        if isinstance(c.get(k), str) and c[k].strip().lower() == "off":
+            c[k] = None
+            off.append(k)
+            continue
+        n = _plain_number(c.get(k))
+        if n is None or n <= 0 or (k.endswith("_per_day") and n != int(n)):
+            bad.append("%s must be a plain %s above 0, like %s (or \"off\" to switch this limit off), got %s"
+                       % (k, "whole number" if k.endswith("_per_day") else "number", DEFAULTS[k], json.dumps(c.get(k))))
+        c[k] = n
+    for k in FLOORS:
+        n = _plain_number(c.get(k))
+        if n is None or n < 0 or (k == "cash_buffer_pct" and n >= 100):
+            bad.append("%s must be a plain number%s, like %s, got %s"
+                       % (k, " between 0 and 100" if k == "cash_buffer_pct" else ", 0 or more", DEFAULTS[k],
+                          json.dumps(c.get(k))))
+        c[k] = n
+    n = _plain_number(c.get("max_position_pct"))
+    if n is None or not 0 < n <= 100:
+        bad.append("max_position_pct must be a plain number above 0 and at most 100, like 75, got %s"
+                   % json.dumps(c.get("max_position_pct")))
+    c["max_position_pct"] = n
+    if c.get("budget") is not None:
+        n = _plain_number(c["budget"])
+        if n is None or n <= 0:
+            bad.append("budget must be a plain number above 0, like 5000, got %s" % json.dumps(c["budget"]))
+        c["budget"] = n
+    for k in SWITCHES:
+        if not isinstance(c.get(k), bool):
+            bad.append("%s must be true or false (no quotes), got %s" % (k, json.dumps(c.get(k))))
+    if c.get("blocked") is None:
+        c["blocked"] = []
+    if not isinstance(c["blocked"], list) or not all(isinstance(b, str) for b in c["blocked"]):
+        bad.append("blocked must be a list of tickers, like [\"GME\", \"AMC\"], got %s" % json.dumps(c["blocked"]))
+    return c, bad, off
 
 
 # ---------------------------------------------------------------- time (New York, no tz files)
@@ -242,6 +315,24 @@ def window_check(now_et, c):
     return [], warns
 
 
+def valid_until(now_et, c, entry, price_time_et=None):
+    """When a PASS given now runs out (New York time). An entry also ends with its price and its window."""
+    ends = [now_et + datetime.timedelta(minutes=FRESH_MINUTES)]
+    if entry:
+        if price_time_et is not None:
+            ends.append(price_time_et + datetime.timedelta(minutes=FRESH_MINUTES))
+        before = hhmm(c.get("no_entries_before"), "no_entries_before")
+        after = hhmm(c.get("no_entries_after"), "no_entries_after")
+        if before is not None or after is not None:
+            d = now_et.date()
+            early = d.isoformat() in NYSE_EARLY_CLOSE
+            ends.append(datetime.datetime.combine(d, EARLY if early else CLOSE))
+            if after is not None:
+                after = _shift(after, 3) if early else after
+                ends.append(datetime.datetime.combine(d, after) + datetime.timedelta(minutes=1))
+    return min(ends)
+
+
 def business_days(today, n=5):
     """The last n NYSE trading days up to and including today, newest first."""
     out, d = [], today
@@ -273,6 +364,11 @@ def fingerprint(order):
     core = {k: order[k] for k in ALPACA_FIELDS if k in order and order[k] is not None}
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def stamp(data):
+    """Same function in trader-broker/ticket.py: changes when your rules or an order's plan change."""
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def _f(x):
@@ -338,13 +434,46 @@ def rec_is_entry(rec):
     return str(rec.get("side", "")).lower() == "buy"
 
 
-def placed_today(state, today):
-    """Orders recorded as placed today by trader-broker."""
-    out = []
+def latest_records(state):
+    """The log with one record per order and day: its latest status. Fills have no fingerprint and all stay."""
+    out, where = [], {}
     for rec in (state or {}).get("orders", []):
-        if rec.get("status") == "placed" and rec_day(rec) == today:
+        fp = rec.get("fingerprint")
+        key = (rec_day(rec), fp)
+        if fp and key in where:
+            out[where[key]] = rec
+        else:
+            if fp:
+                where[key] = len(out)
             out.append(rec)
     return out
+
+
+def _key(rec):
+    return str(rec.get("symbol", "")).upper(), str(rec.get("side", "")).lower()
+
+
+def placed_today(state, today):
+    """Orders that count as placed today: placed, or approved with no result recorded yet (it may be at the
+    broker), or canceled after part of it filled."""
+    recs = [r for r in latest_records(state) if rec_day(r) == today]
+    fills = {_key(r) for r in recs if r.get("status") == "filled"}
+    return [r for r in recs if r.get("status") in ("placed", "approved")
+            or (r.get("status") == "canceled" and _key(r) in fills)]
+
+
+def sells_open(state, today):
+    """{SYM: shares} sold today with no fill recorded yet: they may be gone already."""
+    out = {}
+    for r in latest_records(state):
+        sym, side = _key(r)
+        if side != "sell" or rec_day(r) != today:
+            continue
+        if r.get("status") in ("placed", "approved"):
+            out[sym] = out.get(sym, 0.0) + (_f(r.get("qty")) or 0.0)
+        elif r.get("status") == "filled":
+            out[sym] = out.get(sym, 0.0) - (_f(r.get("qty")) or 0.0)
+    return {s: n for s, n in out.items() if n > 1e-9}
 
 
 def day_trades(state, today):
@@ -353,15 +482,15 @@ def day_trades(state, today):
     is meant to be flat by the close. Returns (count, sorted list of "day SYM")."""
     days = set(business_days(datetime.date.fromisoformat(today)))
     sides = {}
-    for rec in (state or {}).get("orders", []):
-        if rec.get("status") not in ("placed", "filled"):
+    for rec in latest_records(state):
+        if rec.get("status") not in ("approved", "placed", "filled"):
             continue
         d = rec_day(rec)
         if d not in days:
             continue
         key = (d, str(rec.get("symbol", "")).upper())
         sides.setdefault(key, set()).add(str(rec.get("side", "")).lower())
-        if d == today and rec.get("status") == "placed" and rec_is_entry(rec):
+        if d == today and rec.get("status") != "filled" and rec_is_entry(rec):
             sides[key].add("pending")
     hits = sorted("%s %s" % k for k, s in sides.items()
                   if ("buy" in s and "sell" in s) or (k[0] == today and "pending" in s))
@@ -375,13 +504,18 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
 
     now          naive UTC (default: the real clock); its New York date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
-    c = dict(DEFAULTS)
-    c.update(cfg or {})
+    if cfg is not None and not isinstance(cfg, dict):
+        raise RiskError("the config must be a JSON object")
+    c, bad, off = clean_rules(dict(DEFAULTS, **(cfg or {})))
+    if bad:
+        raise RiskError("fix your rules in trader/config.json first, nothing was checked: " + "; ".join(bad))
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
     today = today or now_et.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
+    for k in off:
+        top_warn.append("LIMIT OFF: %s is switched off in your config" % k)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
     done_today = placed_today(state, today)
     count_today = len(done_today)
@@ -394,7 +528,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             "the daily loss" % (r.get("side"), r.get("symbol")))
         else:
             loss_today += ml
-    placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
+    placed_keys = {_key(r): r.get("status") for r in done_today}
+    for r in done_today:
+        if r.get("status") == "approved":
+            top_warn.append("you said yes to a %s %s today and its result is not recorded: it counts as placed "
+                            "(ticket.py result)" % (r.get("side"), r.get("symbol")))
+    selling = sells_open(state, today)
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
     seen = set()
@@ -414,6 +553,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             return None
         age = (now_utc - t).total_seconds()
         return prices[sym] if -60 <= age <= FRESH_MINUTES * 60 else None
+
+    old = sorted(s for s, n in acct["shares"].items() if n and s in prices and fresh(s) is None)
+    if old:
+        top_warn.append("the price of %s is over %d minutes old: your account value may be off"
+                        % (", ".join(old), FRESH_MINUTES))
 
     for i, o in enumerate(orders, 1):
         reasons, warns, info = [], [], []
@@ -526,6 +670,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if kind == "entry" and value is None and q:
             later.append("price: no price for %s to size a %s-share order; add it to "
                          "trader/prices.json (trader-alerts: alerts.py quote %s --write)" % (sym, qty, sym))
+        if kind == "entry" and ref_from == "stale price":
+            later.append("price: the only %s price is over %d minutes old, too old to measure risk from; "
+                         "refresh it (trader-alerts: alerts.py quote %s --write)" % (sym, FRESH_MINUTES, sym))
 
         # blocked list and size
         if sym in blocked:
@@ -566,6 +713,14 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if over and not c.get("allow_short"):
                 reasons.append("short: selling more %s than you hold (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
+        if side == "sell" and kind == "exit" and selling.get(sym):
+            left = held - selling[sym]
+            asked = q if q is not None else (held * value / held_value if value and held_value else held)
+            if asked > left + 1e-9:
+                reasons.append("sold twice: a sell of %s %s was already placed today and its fill is not recorded, "
+                               "so %s of your %s shares are left to sell. Check get_open_position, then record it: "
+                               "ticket.py fill, or ticket.py result --status canceled"
+                               % (_num(selling[sym]), sym, _num(max(left, 0)), _num(held)))
 
         # day-trade checks: stop, loss, reward:risk, daily loss, trades, window, pdt
         max_loss = risk_ps = rr = stop = target = None
@@ -577,7 +732,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if leg_stop and plan_stop and abs(leg_stop - plan_stop) > CENT:
                 warns.append("the bracket stop %s differs from the plan's stop %s: the bracket's is the one "
                              "the broker uses" % (_p(leg_stop), _p(plan_stop)))
-            if stop and not leg_stop:
+            if stop and not leg_stop and c["require_stop"]:
+                later.append("stop: the stop %s is only in the plan, so nothing at the broker would close the trade. "
+                             "Use a bracket with stop_loss_stop_price (trader-budget writes one)" % _p(stop))
+            elif stop and not leg_stop:
                 warns.append("the stop %s is in the plan only, not at the broker: set a stop alert "
                              "(trader-alerts: alerts.py add --from-plan)" % _p(stop))
             if not stop:
@@ -647,7 +805,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if key in seen:
             later.append("duplicate: a second %s %s in this batch" % (side, sym))
         if key in placed_keys:
-            later.append("duplicate: a %s %s was already placed today" % (side, sym))
+            later.append("duplicate: a %s %s was already %s today"
+                         % (side, sym, "approved (result not recorded)" if placed_keys[key] == "approved" else "placed"))
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
         cap_n = int(c.get("max_orders_per_day") or 0)
         if cap_n and count_today + passed_so_far >= cap_n:
@@ -661,6 +820,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             warns.extend("exit, not blocked: " + x for x in later)
 
         verdict = "BLOCK" if reasons else "PASS"
+        used = (price_times or {}).get(sym) if live is not None and typ == "market" else None
+        until = valid_until(now_et, c, kind == "entry", to_eastern(used) if used else None)
         if verdict == "PASS":
             if kind == "entry" and side in ("buy", "sell"):
                 batch_entries += 1
@@ -688,6 +849,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
             "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
             "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "plan_stamp": stamp(o.get("plan")), "valid_until": until.strftime("%Y-%m-%d %H:%M:%S"),
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
@@ -695,6 +857,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "date": today,
         "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
         "paper": bool(c.get("paper", True)),
+        "rules_stamp": stamp(cfg or {}),
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
         "block": sum(1 for r in results if r["verdict"] == "BLOCK"),
@@ -738,6 +901,8 @@ def report(res):
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
     else:
         lines.append("Every order passed. trader-broker still asks you yes or no for each one.")
+        ends = min(r["valid_until"] for r in res["results"])
+        lines.append("This check runs out at %s New York; after that, check again." % ends[11:16])
     lines.append("Education and tooling, not financial advice.")
     return "\n".join(lines)
 

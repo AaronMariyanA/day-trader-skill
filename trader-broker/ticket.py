@@ -10,12 +10,17 @@ work around the one moment that matters, your yes:
             at the stop. An order is READY only if trader-risk passed THIS
             exact order today (matched by fingerprint) and nobody has decided
             on it yet.
+  account   checks that the connected Alpaca account is the one you wrote in
+            your config ("alpaca_account"), and records it for today.
   approve   records your explicit yes for ONE order, with your reply word for
-            word. It refuses "yes to all", "sure", "ok", a yes that names a
-            different stock or amount, and any order that is not READY.
+            word. It refuses "yes to all", "sure", "ok", a yes with any word it
+            does not know ("yes never mind"), a yes that names a different stock
+            or amount, any order that is not READY, and any order while the
+            account is not checked today.
   decline   records a no.
   result    records what happened after the Allow once / Deny card:
-            placed (with the broker's order id), denied, or failed.
+            placed (with the broker's order id), denied, failed, or canceled
+            (after placed, when the broker canceled it unfilled).
   fill      records a fill in trader/portfolio.json (cash and shares).
   flatten   builds a sell ticket that closes a symbol's open position by
             flat_by. It still goes through trader-risk and your yes.
@@ -23,6 +28,7 @@ work around the one moment that matters, your yes:
 
     python3 ticket.py show                    # every order, READY or not
     python3 ticket.py show --index 1 --json   # one ticket as JSON
+    python3 ticket.py account --number PA1234567890   # from get_account_info, read only
     python3 ticket.py approve --index 1 --reply "yes"
     python3 ticket.py result --index 1 --status placed --broker-id 61e6...
     python3 ticket.py fill --symbol TSLA --side buy --qty 8 --price 364.20
@@ -53,6 +59,10 @@ YES_WORDS = ("yes", "y")
 BATCH_WORDS = {"all", "every", "everything", "rest", "remaining", "them", "both", "batch", "each"}
 DOUBT_WORDS = {"no", "not", "dont", "don't", "wait", "cancel", "stop", "but", "maybe", "later",
                "hold", "unless", "if"}
+# the only other words a yes may contain; anything else and the user is asked again
+PLAIN_WORDS = {"yes", "y", "please", "thanks", "thank", "you", "do", "go", "ahead", "now", "place", "it", "this",
+               "that", "the", "a", "one", "order", "trade", "buy", "sell", "of", "for", "at", "share", "shares",
+               "market", "limit", "bracket", "max", "loss", "target", "take", "profit", "dollars", "usd"}
 
 
 class TicketError(Exception):
@@ -149,6 +159,11 @@ def fingerprint(order):
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
+def stamp(data):
+    """Same function as trader-risk/check.py: changes when your rules or an order's plan change."""
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
 def _str_num(v):
     if isinstance(v, bool):
         return v
@@ -192,8 +207,13 @@ def is_bracket(order):
     return oc == "bracket" or (not oc and legs)
 
 
-def max_loss(order):
-    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop)."""
+def max_loss(order, rv=None):
+    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop).
+
+    The figure is trader-risk's own (rv) when there is one, else worked out from qty, entry and stop.
+    A max loss written in the plan is never used."""
+    if rv and _f(rv.get("max_loss")) is not None:
+        return round(_f(rv["max_loss"]), 2), _f(rv.get("stop"))
     stop = _f(order.get("stop_loss_stop_price")) or _f((order.get("plan") or {}).get("stop"))
     q = _f(order.get("qty"))
     if not stop or not q:
@@ -201,8 +221,6 @@ def max_loss(order):
     plan = order.get("plan") or {}
     if str(order.get("type", "market")) == "limit" and _f(order.get("limit_price")):
         entry = _f(order["limit_price"])
-    elif _f(plan.get("max_loss")) is not None:
-        return round(_f(plan["max_loss"]), 2), stop
     else:
         entry = _f(plan.get("entry"))
     if not entry:
@@ -211,7 +229,7 @@ def max_loss(order):
     return round(q * int(round(risk * 100)) / 100.0, 2), stop
 
 
-def plain_parts(order):
+def plain_parts(order, rv=None):
     """The ticket in plain words, one part per line."""
     side = str(order.get("side", "")).upper()
     sym = order.get("symbol", "?")
@@ -227,7 +245,7 @@ def plain_parts(order):
             parts.append(leg)
         if order.get("take_profit_limit_price") is not None:
             parts.append("take-profit %s" % _p(order["take_profit_limit_price"]))
-        loss, stop = max_loss(order)
+        loss, stop = max_loss(order, rv)
         if loss is not None:
             parts.append("max loss about %s if the stop fills at %s (it can fill worse in a fast market)"
                          % (_money(loss), _p(stop)))
@@ -248,13 +266,13 @@ def plain_parts(order):
     return ["%s %s, %s, %s" % (side, what, how, tif)]
 
 
-def plain(order):
+def plain(order, rv=None):
     """BUY $1,250 of AAPL, market order, good for today
     BUY 8 TSLA, market, good for today / stop-loss 358.32 / take-profit 370.04 / max loss about $46.88 ..."""
-    return " / ".join(plain_parts(order))
+    return " / ".join(plain_parts(order, rv))
 
 
-def amount_numbers(order):
+def amount_numbers(order, rv=None):
     nums = []
     for k in ("notional", "qty", "limit_price", "stop_loss_stop_price", "take_profit_limit_price",
               "stop_loss_limit_price"):
@@ -262,13 +280,13 @@ def amount_numbers(order):
             v = _f(order[k])
             if v is not None:
                 nums.append(v)
-    loss, _ = max_loss(order)
+    loss, _ = max_loss(order, rv)
     if loss is not None:
         nums.append(loss)
     return nums
 
 
-def parse_yes(reply, order, batch_symbols=()):
+def parse_yes(reply, order, batch_symbols=(), rv=None):
     """Is this reply an explicit yes for THIS one order? Returns (ok, why)."""
     raw = (reply or "").strip()
     if not raw:
@@ -288,13 +306,29 @@ def parse_yes(reply, order, batch_symbols=()):
     named = tokens & others
     if named:
         return False, "the reply names %s, but this order is for %s" % (", ".join(sorted(named)), sym)
-    nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", raw)]
-    if nums:
-        want = amount_numbers(order)
-        if not any(abs(n - w) < 0.005 for n in nums for w in want):
-            return False, "the reply says %s, but this order is %s" % (
-                ", ".join(_str_num(n) for n in nums), plain(order))
-    return True, "explicit yes for %s" % plain(order)
+    # nothing may be left over: every word, number and sign has to be one that fits a plain yes
+    rest = re.sub(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), " ", raw.upper()) if sym else raw.upper()
+    found = re.findall(r"\d[\d,]*(?:\.\d+)?", rest)
+    rest = re.sub(r"\d[\d,]*(?:\.\d+)?", " ", rest)
+    unknown = [w for w in re.findall(r"[^\s.,!$:;()\-]+", rest) if w.lower() not in PLAIN_WORDS]
+    if unknown:
+        return False, "the reply has more in it than a plain yes (%s); ask again" % ", ".join(
+            w.lower() for w in unknown[:4])
+    side = str(order.get("side", "")).lower()
+    if {"buy", "sell"} & set(words) - {side}:
+        return False, "the reply says %s, but this order is a %s" % ("sell" if side == "buy" else "buy", side)
+    typ = str(order.get("type", "market")).lower()
+    if {"market", "limit"} & set(words) - set(typ.split("_")):
+        return False, "the reply names another order type, but this is a %s order" % typ.replace("_", " ")
+    if re.search(r"\b(one|a)\s+share\b", raw.lower()) and _f(order.get("qty")) != 1:
+        return False, "the reply says one share, but this order is %s" % plain(order, rv)
+    want = amount_numbers(order, rv)
+    wrong = [n for n in found if not any(abs(float(n.replace(",", "")) - w) < 0.005 for w in want)]
+    counts = re.findall(r"(\d[\d,]*(?:\.\d+)?)\s*shares?\b", raw.lower())
+    wrong += [n for n in counts if n not in wrong and abs(float(n.replace(",", "")) - (_f(order.get("qty")) or 0)) > 0.005]
+    if wrong:
+        return False, "the reply says %s, but this order is %s" % (", ".join(wrong), plain(order, rv))
+    return True, "explicit yes for %s" % plain(order, rv)
 
 
 # ---------------------------------------------------------------- state
@@ -312,31 +346,56 @@ def latest(state, fp, today):
     return found
 
 
-def risk_verdict(risk, fp, today):
+def _new_york(text):
+    try:
+        return datetime.datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+
+
+def risk_verdict(risk, fp, today, now=None, cfg=None, order=None):
+    """(verdict, None), or (None, why it does not count). now: naive UTC."""
     if not risk:
         return None, "trader-risk has not checked these orders (run check.py)"
     if risk.get("date") != today:
         return None, "the risk check is from %s, not today; run check.py again" % risk.get("date")
     for r in risk.get("results", []):
         if r.get("fingerprint") == fp:
+            if now is not None:
+                until, et = _new_york(r.get("valid_until")), to_eastern(now)
+                checked = _new_york(risk.get("now_new_york"))
+                if until is None or checked is None:
+                    return None, "the risk check has no end time; run check.py again"
+                if et >= until:
+                    return None, "the risk check ran out at %s New York; run check.py again" % until.strftime("%H:%M")
+                if et < checked - datetime.timedelta(minutes=1):
+                    return None, "the risk check is from later than now; run check.py again"
+            if cfg is not None and risk.get("rules_stamp") != stamp(cfg):
+                return None, "your rules changed after the risk check; run check.py again"
+            if order is not None and r.get("plan_stamp") != stamp(order.get("plan")):
+                return None, "the order's plan changed after the risk check; run check.py again"
             return r, None
     return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, now=None, cfg=None):
     """(ready, label, risk_result)"""
     fp = fingerprint(order)
-    rv, why = risk_verdict(risk, fp, today)
-    if rv is None:
-        return False, "NOT READY: " + why, None
-    if rv.get("verdict") != "PASS":
-        return False, "BLOCKED by trader-risk: " + "; ".join(rv.get("reasons", [])), rv
+    rv, why = risk_verdict(risk, fp, today, now, cfg, order)
     rec = latest(state, fp, today)
     if rec:
         st = rec.get("status")
         if st == "approved":
+            until = _new_york(rec.get("valid_until"))
+            if now is not None and until is not None and to_eastern(now) >= until:
+                return False, ("APPROVED by you at %s, but the risk check has run out. If it was not sent, do not "
+                               "send it: record it as failed and check again" % rec.get("at")), rv
             return False, "APPROVED by you at %s, waiting for the place_stock_order call" % rec.get("at"), rv
         return False, "DONE: %s at %s" % (st, rec.get("at")), rv
+    if rv is None:
+        return False, "NOT READY: " + why, None
+    if rv.get("verdict") != "PASS":
+        return False, "BLOCKED by trader-risk: " + "; ".join(rv.get("reasons", [])), rv
     return True, "READY: trader-risk PASS, waiting for your yes", rv
 
 
@@ -347,15 +406,35 @@ def kind_of(order, rv):
     return "entry" if str(order.get("side", "")).lower() == "buy" else "exit"
 
 
+# ---------------------------------------------------------------- which account
+
+def _account_no(v):
+    return re.sub(r"\s", "", str(v or "")).upper()
+
+
+def account_status(cfg, state, today):
+    """(checked today, words for the ticket). "paper" in the config is only what you meant to use; the account
+    number tells which account is really connected. With Interactive Brokers you see the account in IBKR."""
+    paper = cfg.get("paper", True) is not False
+    name = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
+    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
+        return True, name + " in your settings (check it in IBKR)"
+    want, rec = _account_no(cfg.get("alpaca_account")), state.get("account") or {}
+    if want and rec.get("date") == today and rec.get("id") == stamp([want, paper]):
+        if rec.get("match"):
+            return True, "%s ending %s (checked today)" % (name, want[-4:])
+        return False, "WRONG ACCOUNT CONNECTED, not the one in your settings"
+    return False, "%s in your settings, NOT CHECKED with Alpaca" % name
+
+
 # ---------------------------------------------------------------- rendering
 
-def render(order, idx, total, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+def render(order, idx, total, cfg, risk, state, today, now=None):
+    ready, label, rv = status_of(order, risk, state, today, now, cfg)
     broker = str(cfg.get("broker", "alpaca")).lower()
-    paper = cfg.get("paper", True)
-    acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
+    known, acct = account_status(cfg, state, today)
     lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
-    for part in plain_parts(order):
+    for part in plain_parts(order, rv):
         lines.append("  " + part)
     if order.get("why"):
         lines.append("  why: " + order["why"])
@@ -372,17 +451,22 @@ def render(order, idx, total, cfg, risk, state, today):
         if is_bracket(order):
             lines.append("  Alpaca places the entry, then the stop-loss and the take-profit as two orders")
             lines.append("  that cancel each other: when one fills, the other is canceled.")
-    if ready:
+    if ready and not known:
+        lines.append("  NOT READY for your yes: check the account first. Read the account number with")
+        lines.append("  get_account_info, then: ticket.py account --number <that number>")
+    elif ready:
         lines.append("  Reply \"yes\" to place this one order, or \"no\" to skip it.")
         if broker != "ibkr":
             lines.append("  Claude's own card then asks again: Allow once places it, Deny stops it.")
-    return "\n".join(lines), ready
+    return "\n".join(lines), ready and known
 
 
-def ticket_json(order, idx, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
-    loss, stop = max_loss(order)
-    return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
+def ticket_json(order, idx, cfg, risk, state, today, now=None):
+    ready, label, rv = status_of(order, risk, state, today, now, cfg)
+    known, acct = account_status(cfg, state, today)
+    loss, stop = max_loss(order, rv)
+    return {"index": idx, "ready": ready and known, "status": label, "account": acct, "account_checked": known,
+            "plain": plain(order, rv),
             "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
             "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
             "tool_input": tool_input(order), "why": order.get("why", ""),
@@ -483,12 +567,12 @@ def cmd_show(a):
     orders, cfg, risk, state, today, now = _load(a)
     picks = [(a.index, _pick(orders, a.index))] if a.index else list(enumerate(orders, 1))
     if a.json:
-        out = [ticket_json(o, i, cfg, risk, state, today) for i, o in picks]
+        out = [ticket_json(o, i, cfg, risk, state, today, now) for i, o in picks]
         print(json.dumps(out[0] if a.index else out, indent=2))
         return 0 if any(t["ready"] for t in out) else 1
     blocks, any_ready = [], False
     for i, o in picks:
-        text, ready = render(o, i, len(orders), cfg, risk, state, today)
+        text, ready = render(o, i, len(orders), cfg, risk, state, today, now)
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
@@ -497,32 +581,56 @@ def cmd_show(a):
     return 0 if any_ready else 1
 
 
+def cmd_account(a):
+    cfg = read_json(a.config, "config", required=False) or {}
+    now, today = _clock(a)
+    want, got = _account_no(cfg.get("alpaca_account")), _account_no(a.number)
+    if not want:
+        raise TicketError("your config has no \"alpaca_account\". The user copies the account number from the "
+                          "Alpaca dashboard into trader/config.json; never fill it in from get_account_info")
+    state = load_state(a.state)
+    state["account"] = {"date": today, "at": ny_iso(now), "match": got == want, "last4": got[-4:],
+                        "id": stamp([want, cfg.get("paper", True) is not False])}
+    write_json(a.state, state)
+    if got != want:
+        print("WRONG ACCOUNT: the connected account ends %s, your settings say %s. Nothing can be approved."
+              % (got[-4:], want[-4:]))
+        return 1
+    print("Account checked for today: %s." % account_status(cfg, state, today)[1])
+    return 0
+
+
 def cmd_approve(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    ready, label, rv = status_of(order, risk, state, today)
+    ready, label, rv = status_of(order, risk, state, today, now, cfg)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
-    ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders])
+    known, acct = account_status(cfg, state, today)
+    if not known:
+        raise TicketError("order %d is not ready: %s. Run ticket.py account --number <from get_account_info>"
+                          % (a.index, acct))
+    ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders], rv)
     if not ok:
         print("Not recorded: %s. Ask the user again with the ticket for order %d." % (why, a.index))
         return 1
-    loss, stop = max_loss(order)
+    loss, stop = max_loss(order, rv)
     rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
-           "plain": plain(order), "status": "approved", "reply": a.reply,
+           "plain": plain(order, rv), "status": "approved", "reply": a.reply,
+           "valid_until": rv.get("valid_until"),
            "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
-    print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
+    print("Recorded your yes for order %d: %s." % (a.index, plain(order, rv)))
     if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
     else:
-        print("Now call place_stock_order with exactly:")
+        print("Now, before %s New York, call place_stock_order with exactly:" % rv["valid_until"][11:16])
         print(json.dumps(tool_input(order), indent=2))
         print("Claude's card shows Allow once / Deny. Then: ticket.py result --index %d --status "
-              "placed|denied|failed" % a.index)
+              "placed|denied|failed. Until you record it, it counts as placed." % a.index)
     return 0
 
 
@@ -543,7 +651,9 @@ def cmd_result(a):
     order = _pick(orders, a.index)
     fp = fingerprint(order)
     rec = latest(state, fp, today)
-    if not rec or rec.get("status") != "approved":
+    if a.status == "canceled" and rec and rec.get("status") == "placed":
+        pass                                     # the broker canceled it after it was placed
+    elif not rec or rec.get("status") != "approved":
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
     new = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
            "side": rec["side"], "plain": rec["plain"], "status": a.status}
@@ -673,10 +783,15 @@ def main(argv=None):
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply")
+    p = sub.add_parser("account", help="check that the connected Alpaca account is the one in your config")
+    p.add_argument("--number", required=True, help="account_number from get_account_info")
+    p.add_argument("--config", default="trader/config.json")
+    p.add_argument("--state", default="trader/state/broker.json")
+    clock(p)
     p = sub.add_parser("result", help="record what happened after the Allow once / Deny card")
     common(p)
     p.add_argument("--index", type=int, required=True)
-    p.add_argument("--status", required=True, choices=["placed", "denied", "failed"])
+    p.add_argument("--status", required=True, choices=["placed", "denied", "failed", "canceled"])
     p.add_argument("--broker-id")
     p.add_argument("--note")
     p.add_argument("--filled-qty")
@@ -710,7 +825,7 @@ def main(argv=None):
         return 1
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
-                "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
+                "account": cmd_account, "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
     except TicketError as e:
         print("ticket.py: %s" % e, file=sys.stderr)
         return 1

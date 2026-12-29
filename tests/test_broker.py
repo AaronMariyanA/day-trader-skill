@@ -16,6 +16,7 @@ ORDERS_PATH = os.path.join(FIX, "trader-risk", "orders-tsla.json")
 PLAN_PATH = os.path.join(FIX, "trader-budget", "plan-tsla.json")
 NOW = "2026-10-19 10:15"
 TODAY = "2026-10-19"
+ACCOUNT = "PA3TEST00001"
 AAPL = {"symbol": "AAPL", "side": "buy", "notional": "1250", "type": "market", "time_in_force": "day"}
 BATCH = ["AAPL", "AXP", "GOOGL", "KO", "BAC"]
 TSLA_CALL = {"symbol": "TSLA", "side": "buy", "qty": "8", "type": "market", "time_in_force": "day",
@@ -97,7 +98,7 @@ class DesktopConfig(unittest.TestCase):
     def test_example_is_paper_with_placeholder_keys(self):
         with open(os.path.join(ROOT, "trader-broker", "claude_desktop_config.example.json")) as fh:
             server = json.load(fh)["mcpServers"]["alpaca"]
-        self.assertEqual((server["command"], server["args"]), ("uvx", ["alpaca-mcp-server"]))
+        self.assertEqual((server["command"], server["args"]), ("uvx", ["alpaca-mcp-server@2.4.1"]))
         self.assertEqual(server["env"]["ALPACA_PAPER_TRADE"], "true")
         for k in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY"):
             self.assertIn("NEVER_IN_CHAT", server["env"][k])
@@ -109,7 +110,11 @@ class Flow(unittest.TestCase):
         self.orders = os.path.join(self.d, "orders.json")
         shutil.copy(ORDERS_PATH, self.orders)
         self.cfg = os.path.join(self.d, "config.json")
-        shutil.copy(CFG_PATH, self.cfg)
+        with open(CFG_PATH) as fh:
+            c = json.load(fh)
+        c["alpaca_account"] = ACCOUNT
+        with open(self.cfg, "w") as fh:
+            json.dump(c, fh)
         self.risk = os.path.join(self.d, "state", "risk.json")
         self.state = os.path.join(self.d, "state", "broker.json")
         self.pf = os.path.join(self.d, "portfolio.json")
@@ -127,6 +132,9 @@ class Flow(unittest.TestCase):
             return check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
                                "--prices", self.none, "--state", self.state, "--now", now, "--out", self.risk])
 
+    def check_account(self, number=ACCOUNT, now=NOW):
+        return run(["account", "--number", number, "--config", self.cfg, "--state", self.state, "--now", now])
+
     def state_doc(self):
         with open(self.state) as fh:
             return json.load(fh)
@@ -142,9 +150,10 @@ class Flow(unittest.TestCase):
 
     def test_the_full_two_yes_flow(self):
         self.assertEqual(self.run_risk(), 0)
+        self.assertEqual(self.check_account()[0], 0)
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertEqual(code, 0)
-        self.assertIn("ORDER 1 of 1, PAPER account, Alpaca", text)
+        self.assertIn("ORDER 1 of 1, PAPER account ending 0001 (checked today), Alpaca", text)
         for part in TSLA_PLAIN.split(" / "):
             self.assertIn("  " + part + "\n", text)
         self.assertIn("READY: trader-risk PASS", text)
@@ -157,7 +166,7 @@ class Flow(unittest.TestCase):
         code, text, _ = run(self.args("approve", "--index", "1", "--reply", "sure"))
         self.assertEqual(code, 1)
         self.assertIn("Not recorded", text)
-        self.assertFalse(os.path.exists(self.state))
+        self.assertEqual(self.state_doc()["orders"], [])
 
         code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
         self.assertEqual(code, 0)
@@ -195,6 +204,7 @@ class Flow(unittest.TestCase):
 
     def test_flatten_by_the_close(self):
         self.run_risk()
+        self.check_account()
         run(self.args("approve", "--index", "1", "--reply", "yes"))
         run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc",
                       "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf))

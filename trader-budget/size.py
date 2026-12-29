@@ -56,6 +56,7 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 
 # v2 defaults: the contract's config.example.json. Missing keys fall back to these.
@@ -90,6 +91,76 @@ SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "overs
 
 class SizeError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- the rules
+
+# Every rule is read by the same strict reader (same code in trader-risk/check.py). A limit that
+# cannot be read stops the run: it never switches itself off.
+CAPS = ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_order_usd", "max_trades_per_day",
+        "max_orders_per_day")                       # above 0, or "off" to switch it off on purpose
+FLOORS = ("min_order_usd", "min_reward_risk", "cash_buffer_pct")                              # 0 or more
+SWITCHES = ("require_stop", "paper", "allow_options", "allow_margin", "allow_short", "pdt_guard")
+
+
+def _plain_number(v):
+    """50, 50.0 or "50" -> the number; anything else ("$50", true, null, "nan") -> None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        return None
+    if isinstance(v, str):
+        if not re.match(r"^\s*\d+(\.\d+)?\s*$", v):
+            return None
+        v = float(v)
+    return v if v == v and abs(v) != float("inf") else None
+
+
+def clean_rules(c):
+    """(rules, problems, switched off). The rules with every number read; a cap set to "off" becomes None."""
+    c, bad, off = dict(c), [], []
+    for k in CAPS:
+        if isinstance(c.get(k), str) and c[k].strip().lower() == "off":
+            c[k] = None
+            off.append(k)
+            continue
+        n = _plain_number(c.get(k))
+        if n is None or n <= 0 or (k.endswith("_per_day") and n != int(n)):
+            bad.append("%s must be a plain %s above 0, like %s (or \"off\" to switch this limit off), got %s"
+                       % (k, "whole number" if k.endswith("_per_day") else "number", DEFAULTS[k], json.dumps(c.get(k))))
+        c[k] = n
+    for k in FLOORS:
+        n = _plain_number(c.get(k))
+        if n is None or n < 0 or (k == "cash_buffer_pct" and n >= 100):
+            bad.append("%s must be a plain number%s, like %s, got %s"
+                       % (k, " between 0 and 100" if k == "cash_buffer_pct" else ", 0 or more", DEFAULTS[k],
+                          json.dumps(c.get(k))))
+        c[k] = n
+    n = _plain_number(c.get("max_position_pct"))
+    if n is None or not 0 < n <= 100:
+        bad.append("max_position_pct must be a plain number above 0 and at most 100, like 75, got %s"
+                   % json.dumps(c.get("max_position_pct")))
+    c["max_position_pct"] = n
+    if c.get("budget") is not None:
+        n = _plain_number(c["budget"])
+        if n is None or n <= 0:
+            bad.append("budget must be a plain number above 0, like 5000, got %s" % json.dumps(c["budget"]))
+        c["budget"] = n
+    for k in SWITCHES:
+        if not isinstance(c.get(k), bool):
+            bad.append("%s must be true or false (no quotes), got %s" % (k, json.dumps(c.get(k))))
+    if c.get("blocked") is None:
+        c["blocked"] = []
+    if not isinstance(c["blocked"], list) or not all(isinstance(b, str) for b in c["blocked"]):
+        bad.append("blocked must be a list of tickers, like [\"GME\", \"AMC\"], got %s" % json.dumps(c["blocked"]))
+    return c, bad, off
+
+
+def checked_rules(cfg):
+    if cfg is not None and not isinstance(cfg, dict):
+        raise SizeError("the config must be a JSON object")
+    c, bad, _ = clean_rules(dict(DEFAULTS, **(cfg or {})))
+    if bad:
+        raise SizeError("fix your rules in trader/config.json first, nothing was sized: " + "; ".join(bad))
+    return c
 
 
 # ---------------------------------------------------------------- time (New York, no tz files)
@@ -168,10 +239,9 @@ def read_json(path, what):
 
 
 def load_config(path):
-    cfg = dict(DEFAULTS)
-    if path and os.path.exists(path):
-        cfg.update(read_json(path, "config"))
-    return cfg
+    own = read_json(path, "config") if path and os.path.exists(path) else {}
+    checked_rules(own)
+    return dict(DEFAULTS, **own)
 
 
 def _f(x):
@@ -309,8 +379,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     price  a FRESH latest price; a market order is sized at the higher of it and the plan's entry
     cash   the cash in trader/portfolio.json, if there is one
     today  New York date (YYYY-MM-DD); a plan for another day is refused"""
-    c = dict(DEFAULTS)
-    c.update(cfg or {})
+    c = checked_rules(cfg)
     if not isinstance(plan, dict):
         raise SizeError("the plan is not a JSON object")
     sym = str(plan.get("symbol") or "").strip().upper()
